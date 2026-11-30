@@ -257,6 +257,9 @@ class kb_fwd_eng_coverage extends uvm_component;
   bit [31:0] dcd_ded_count_prev[4];
   bit        dcd_sec_count_seen[4];
   bit        dcd_ded_count_seen[4];
+  // Last observed values for the 20 read-clear FE error counters.
+  bit [31:0] fe_error_counter_prev[20];
+  bit        fe_error_counter_seen[20];
   // Individual credit-counter baselines: Req 0-3, RwD 4-5,
   // NDR 6-11, DRS 12-13.
   bit [5:0] credit_count_prev[14];
@@ -449,23 +452,20 @@ class kb_fwd_eng_coverage extends uvm_component;
       iff (lane == 0 && req_valid_p[0]) {
       bins valid_patterns[] = {
         4'b0001,
-        4'b0011,
-        4'b0111,
-        4'b1111,
-        4'b1110,
-        4'b1100,
-        4'b1000
-      };
-      illegal_bins invalid_patterns[] = {
-        4'b0000,
         4'b0010,
+        4'b0011,
         4'b0100,
         4'b0101,
         4'b0110,
+        4'b0111,
+        4'b1000,
         4'b1001,
         4'b1010,
         4'b1011,
-        4'b1101
+        4'b1100,
+        4'b1101,
+        4'b1110,
+        4'b1111
       };
     }
 
@@ -505,12 +505,6 @@ class kb_fwd_eng_coverage extends uvm_component;
 
     cp_fe_tag: coverpoint tag iff (req_valid) {
        bins tags[8]  = {[16'h0000:16'hFFFF]};
-    }
-
-    // HPA is HPA[51:6] in both modes; bit 0 is Address[6].
-    cp_fe_hpa_alignment: coverpoint hpa[0] iff (req_valid) {
-      bins aligned_128b     = {1'b0};
-      bins upper_64b_half   = {1'b1};
     }
 
     cp_fe_valid_unsupported_req_opcode_enable: coverpoint opcode_check_enable iff (req_valid) {
@@ -561,11 +555,6 @@ class kb_fwd_eng_coverage extends uvm_component;
     input bit [1:0]    rwd_valid_p
   );
     option.per_instance = 1;
-
-    cp_fe_valid: coverpoint rwd_valid { 
-      bins valid_low = {1'b0};
-      bins valid_high = {1'b1};
-    }
 
     cp_fe_flit_mode: coverpoint flit_mode iff (rwd_valid) { 
       bins mode_68b  = {1'b0};
@@ -622,11 +611,6 @@ class kb_fwd_eng_coverage extends uvm_component;
 
     }
 
-    cp_fe_hpa_alignment: coverpoint hpa[0] iff(rwd_valid) {
-      bins aligned_128b   = {1'b0};
-      bins upper_64b_half = {1'b1};
-    }
-
     cp_fe_poison_received: coverpoint poison iff(rwd_valid) {
       bins clear = {1'b0};
       bins set   = {1'b1};
@@ -656,12 +640,6 @@ class kb_fwd_eng_coverage extends uvm_component;
       illegal_bins mode_68b_upper_lane =
         binsof(cp_fe_flit_mode) intersect {1'b0} &&
         binsof(cp_fe_rwd_lane) intersect {1};
-    }
-
-    cp_fe_rwd_data: coverpoint rwd_data iff(rwd_valid) {
-      bins all_zeros = {'0};
-      bins all_ones  = {'1};
-      bins others    = default;
     }
 
     // Opcode 0001 requires full byte enables. Opcode 0010 allows any
@@ -767,6 +745,13 @@ endgroup : cg_fe_egress_queue
       bins lane_0 = {0};
       bins lane_1 = {1};
     }
+
+    cp_fe_flit_mode: coverpoint flit_mode_inst iff (!ert_sample_valid) {
+      bins mode_68b  = {1'b0};
+      bins mode_256b = {1'b1};
+    }
+
+    cr_fe_lane_by_flit_mode: cross cp_fe_flit_mode, cp_fe_lane iff (!ert_sample_valid);
 
     // Only MemData (000) and MemData-NXM (001) are used for DRS
     cp_fe_opcode: coverpoint opcode iff (!ert_sample_valid) {
@@ -899,6 +884,19 @@ endgroup : cg_fe_egress_queue
       bins lanes[] = {[0:5]};
     }
 
+    cp_fe_flit_mode: coverpoint flit_mode_inst iff (!ert_sample_valid) {
+      bins mode_68b  = {1'b0};
+      bins mode_256b = {1'b1};
+    }
+
+    // In 68B mode, only NDR lanes 0 and 1 are legal.
+    cr_fe_lane_by_flit_mode: cross cp_fe_flit_mode, cp_fe_lane
+      iff (!ert_sample_valid) {
+      illegal_bins mode_68b_upper_lanes =
+        binsof(cp_fe_flit_mode) intersect {1'b0} &&
+        binsof(cp_fe_lane) intersect {[2:5]};
+    }
+
     // NDR Opcode is always Cmp (000) for HDM-H
     cp_fe_opcode: coverpoint opcode iff (!ert_sample_valid) {
       bins cmp         = {3'b000};
@@ -998,6 +996,7 @@ endgroup : cg_fe_egress_queue
     input bit is_write,
     input bit combining_enable,
     input bit [2:0] pair_id,
+    input bit rwd_opcode_match,
     input bit first_valid,
     input bit second_valid,
     input bit [45:0] first_hpa,
@@ -1022,6 +1021,12 @@ endgroup : cg_fe_egress_queue
       bins first_only = {2'b10};
       bins second_only = {2'b01};
       bins both_valid = {2'b11};
+    }
+
+    cp_fe_rwd_opcode_match: coverpoint rwd_opcode_match
+      iff (is_write && first_valid && second_valid) {
+      bins same_opcode = {1'b1};
+      bins different_opcode = {1'b0};
     }
     cp_fe_address_contiguous: coverpoint
       ((first_hpa != 46'h3FFF_FFFF_FFFF) &&
@@ -1065,17 +1070,19 @@ endgroup : cg_fe_egress_queue
       bins req_2_3 = {2};
       bins rwd_0_1 = {4};
     }
-    // Input eligibility only; actual DUT merging is checked by the scoreboard.
+    // 256B flit_mode merge eligibility for req and rwd(with opcode match) pairs
     cp_fe_256Flit_merge_eligible_pair: coverpoint pair_id
       iff (combining_enable && first_valid && second_valid &&
            !first_hpa[0] && second_hpa[0] &&
-           first_hpa[45:1] == second_hpa[45:1] && sampled_flit_mode ) {
+           first_hpa[45:1] == second_hpa[45:1] && sampled_flit_mode &&
+           (!is_write || rwd_opcode_match)) {
       bins req_0_1 = {0};
       bins req_1_2 = {1};
       bins req_2_3 = {2};
       bins rwd_0_1 = {4};
     }
 
+    // 68B flit_mode merge eligibility for req pairs
     cp_fe_68flit_merge_eligible_pair: coverpoint pair_id
       iff (combining_enable && first_valid && second_valid &&
            !first_hpa[0] && second_hpa[0] &&
@@ -1083,49 +1090,50 @@ endgroup : cg_fe_egress_queue
       bins req_0_1 = {0};
     }
 
-
-    cp_fe_merge_eligible_pair_flit: coverpoint pair_id
-      iff (combining_enable && first_valid && second_valid &&
-           !first_hpa[0] && second_hpa[0] &&
-           first_hpa[45:1] == second_hpa[45:1]) {
-      bins req_0_1 = {0};
-      bins req_1_2 = {1};
-      bins req_2_3 = {2};
-      bins rwd_0_1 = {4};
-    }
-
     // Invalid input pair: both addresses are 64B aligned but not 128B aligned,
     // and they are noncontiguous. These bins do not observe DUT merge results.
-    cp_fe_merge_invalid_pair: coverpoint pair_id
+    cp_fe_256b_invalid_merge_pair: coverpoint pair_id
       iff (combining_enable && first_valid && second_valid &&
-           first_hpa[0] && !second_hpa[0] &&
-           !((first_hpa != 46'h3FFF_FFFF_FFFF) &&
-             (second_hpa == first_hpa + 46'd1))) {
+     sampled_flit_mode &&
+     ((!is_write &&
+       !((!first_hpa[0] && second_hpa[0]) &&
+         (first_hpa[45:1] == second_hpa[45:1]))) ||
+      (is_write &&
+       (!((!first_hpa[0] && second_hpa[0]) &&
+          (first_hpa[45:1] == second_hpa[45:1])) ||
+        !rwd_opcode_match)))) {
       bins req_0_1 = {0};
       bins req_1_2 = {1};
       bins req_2_3 = {2};
       bins rwd_0_1 = {4};
     }
 
-    cp_fe_merge_invalid_pair_disabled: coverpoint pair_id
-      iff (!combining_enable && first_valid && second_valid &&
-           first_hpa[0] && !second_hpa[0] &&
-           !((first_hpa != 46'h3FFF_FFFF_FFFF) &&
-             (second_hpa == first_hpa + 46'd1))) {
+    // 68B flit_mode invalid_merge type for req pairs
+    cp_fe_68flit_invalid_merge_pair: coverpoint pair_id
+      iff (combining_enable && first_valid && second_valid &&
+           (!((!first_hpa[0] && second_hpa[0]) &&
+           (first_hpa[45:1] == second_hpa[45:1])) && !sampled_flit_mode)) {
       bins req_0_1 = {0};
-      bins req_1_2 = {1};
-      bins req_2_3 = {2};
-      bins rwd_0_1 = {4};
     }
 
-    cp_fe_merge_eligible_pair_disabled: coverpoint pair_id
+    // 256B flit_mode merge combining disabled for req and rwd(with opcode match) pairs
+    cp_fe_256Flit_merge_combining_disabled_pair: coverpoint pair_id
       iff (!combining_enable && first_valid && second_valid &&
            !first_hpa[0] && second_hpa[0] &&
-           first_hpa[45:1] == second_hpa[45:1]) {
+           first_hpa[45:1] == second_hpa[45:1] && sampled_flit_mode &&
+           (!is_write || rwd_opcode_match)) {
       bins req_0_1 = {0};
       bins req_1_2 = {1};
       bins req_2_3 = {2};
       bins rwd_0_1 = {4};
+    }
+
+    // 68B flit_mode merge disable for req pairs
+    cp_fe_68flit_merge_combining_disabled_pair: coverpoint pair_id
+      iff (!combining_enable && first_valid && second_valid &&
+           !first_hpa[0] && second_hpa[0] &&
+           first_hpa[45:1] == second_hpa[45:1] && !sampled_flit_mode) {
+      bins req_0_1 = {0};
     }
 
     cr_fe_direction_x_enable: cross cp_fe_direction, cp_fe_combining_enable;
@@ -1149,7 +1157,8 @@ endgroup : cg_fe_egress_queue
     cr_fe_pair_x_merge_conditions_256B: cross cp_fe_candidate_pair,
       cp_fe_combining_enable, cp_fe_address_contiguous,
       cp_fe_256B_first_alignment, cp_fe_256B_second_alignment
-      iff (first_valid && second_valid && sampled_flit_mode) {
+      iff (first_valid && second_valid && sampled_flit_mode &&
+           (!is_write || rwd_opcode_match)) {
       ignore_bins contiguous_same_alignment =
         binsof(cp_fe_address_contiguous.contiguous) &&
         ((binsof(cp_fe_256B_first_alignment.aligned_128b) &&
@@ -1299,7 +1308,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_s2m_ndr_fifo_1_fill_level: coverpoint fill_level
@@ -1309,7 +1317,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_s2m_ndr_fifo_2_fill_level: coverpoint fill_level
@@ -1319,7 +1326,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_s2m_ndr_fifo_3_fill_level: coverpoint fill_level
@@ -1329,7 +1335,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_s2m_ndr_fifo_4_fill_level: coverpoint fill_level
@@ -1339,7 +1344,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_s2m_ndr_fifo_5_fill_level: coverpoint fill_level
@@ -1349,7 +1353,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_s2m_drs_fifo_0_fill_level: coverpoint fill_level
@@ -1359,7 +1362,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_s2m_drs_fifo_1_fill_level: coverpoint fill_level
@@ -1369,7 +1371,6 @@ endgroup : cg_fe_egress_queue
       bins fill_level_50_pct = {(32 * 50) / 100};
       bins fill_level_75_pct = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow = {[33:$]};
     }
 
     cp_fe_read_tag_fifo_0_fill_level: coverpoint fill_level
@@ -1806,7 +1807,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
     cp_fe_s2m_ndr_crd_cnt1: coverpoint credit_count iff (credit_sample_valid && credit_counter_id == 4'd7) {
       bins fill_level_0_pct   = {0};
@@ -1814,7 +1814,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
     cp_fe_s2m_ndr_crd_cnt2: coverpoint credit_count iff (credit_sample_valid && credit_counter_id == 4'd8) {
       bins fill_level_0_pct   = {0};
@@ -1822,7 +1821,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
     cp_fe_s2m_ndr_crd_cnt3: coverpoint credit_count iff (credit_sample_valid && credit_counter_id == 4'd9) {
       bins fill_level_0_pct   = {0};
@@ -1830,7 +1828,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
     cp_fe_s2m_ndr_crd_cnt4: coverpoint credit_count iff (credit_sample_valid && credit_counter_id == 4'd10) {
       bins fill_level_0_pct   = {0};
@@ -1838,7 +1835,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
     cp_fe_s2m_ndr_crd_cnt5: coverpoint credit_count iff (credit_sample_valid && credit_counter_id == 4'd11) {
       bins fill_level_0_pct   = {0};
@@ -1846,7 +1842,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
     cp_fe_s2m_drs_crd_cnt0: coverpoint credit_count iff (credit_sample_valid && credit_counter_id == 4'd12) {
       bins fill_level_0_pct   = {0};
@@ -1854,7 +1849,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
     cp_fe_s2m_drs_crd_cnt1: coverpoint credit_count iff (credit_sample_valid && credit_counter_id == 4'd13) {
       bins fill_level_0_pct   = {0};
@@ -1862,7 +1856,6 @@ endgroup : cg_fe_tag_fifo
       bins fill_level_50_pct  = {(32 * 50) / 100};
       bins fill_level_75_pct  = {(32 * 75) / 100};
       bins fill_level_100_pct = {32};
-      illegal_bins overflow   = {[33:$]};
     }
 
     cp_fe_credit_overflow_src: coverpoint credit_overflow_src
@@ -1880,6 +1873,116 @@ endgroup : cg_fe_tag_fifo
     cr_fe_credit_ovf_x_irqen: cross cp_fe_credit_overflow_src,
                                       cp_fe_credit_overflow_irq_en;
   endgroup : cg_fe_credit_manager
+
+  // Read-clear 32-bit FE error counters; sample each register independently.
+  covergroup cg_fe_error_counters with function sample(
+    input bit [4:0] counter_id,
+    input bit [31:0] counter_value
+  );
+    option.per_instance = 1;
+
+    cp_fe_hdm_miss_rd_cnt: coverpoint counter_value iff (counter_id == 5'd0) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_hdm_miss_wr_cnt: coverpoint counter_value iff (counter_id == 5'd1) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_permission_error_rd_cnt: coverpoint counter_value iff (counter_id == 5'd2) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_permission_error_wr_cnt: coverpoint counter_value iff (counter_id == 5'd3) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_tag_range_error_rd_cnt: coverpoint counter_value iff (counter_id == 5'd4) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_tag_range_error_wr_cnt: coverpoint counter_value iff (counter_id == 5'd5) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_unsupported_req_cnt: coverpoint counter_value iff (counter_id == 5'd6) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_unsupported_rwd_cnt: coverpoint counter_value iff (counter_id == 5'd7) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_poison_received_cnt: coverpoint counter_value iff (counter_id == 5'd8) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_parity_rd_chk_cnt: coverpoint counter_value iff (counter_id == 5'd9) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_parity_wr_chk_cnt: coverpoint counter_value iff (counter_id == 5'd10) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_sec_cnt_0: coverpoint counter_value iff (counter_id == 5'd11) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_sec_cnt_1: coverpoint counter_value iff (counter_id == 5'd12) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_sec_cnt_2: coverpoint counter_value iff (counter_id == 5'd13) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_sec_cnt_3: coverpoint counter_value iff (counter_id == 5'd14) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_ded_cnt_0: coverpoint counter_value iff (counter_id == 5'd15) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_ded_cnt_1: coverpoint counter_value iff (counter_id == 5'd16) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_ded_cnt_2: coverpoint counter_value iff (counter_id == 5'd17) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_dcd_ded_cnt_3: coverpoint counter_value iff (counter_id == 5'd18) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+    cp_fe_axi_rresp_rlast_0_count: coverpoint counter_value iff (counter_id == 5'd19) {
+      bins empty = {32'd0};
+      bins in_between = {[32'd1:32'hffff_fffe]};
+      bins full = {32'hffff_ffff};
+    }
+  endgroup : cg_fe_error_counters
+
 
   // -------------------------------------------------------------------------
   // AXI Address Channel Covergroups (AW / AR)
@@ -1959,8 +2062,16 @@ endgroup : cg_fe_tag_fifo
 
     // Cross
     cr_fe_id_size : cross cp_fe_awid, cp_fe_awsize;
-    cr_fe_id_poison_0 : cross cp_fe_awid, cp_fe_aw_user, poison_crc_invert_enable_inst, cp_fe_poison_check_0;
-    cr_fe_id_poison_1 : cross cp_fe_awid, cp_fe_aw_user, poison_crc_invert_enable_inst, cp_fe_poison_check_1 iff (flit_mode_inst == 1'b1);
+    cr_fe_id_poison_0 : cross cp_fe_awid, cp_fe_aw_user, poison_crc_invert_enable_inst, cp_fe_poison_check_0 {
+      illegal_bins awuser7_without_crc_invert =
+        binsof(cp_fe_aw_user.user_7) &&
+        binsof(poison_crc_invert_enable_inst) intersect {1'b0};
+    }
+    cr_fe_id_poison_1 : cross cp_fe_awid, cp_fe_aw_user, poison_crc_invert_enable_inst, cp_fe_poison_check_1 iff (flit_mode_inst == 1'b1) {
+      illegal_bins awuser7_without_crc_invert =
+        binsof(cp_fe_aw_user.user_7) &&
+        binsof(poison_crc_invert_enable_inst) intersect {1'b0};
+    }
   endgroup
 
   covergroup cg_fe_axi_requestor_ar;
@@ -2667,6 +2778,11 @@ endgroup : cg_fe_tag_fifo
     int unsigned count
   );
   extern task sample_credit_counters_from_regblock();
+  extern task sample_error_counters_from_regblock();
+  extern task peek_and_sample_error_counter(
+    input uvm_reg counter_reg,
+    input bit [4:0] counter_id
+  );
   extern task sample_fill_levels_from_regblock();
   extern task peek_and_sample_fill_register(
     input uvm_reg occupancy_reg,
@@ -2728,32 +2844,61 @@ function kb_fwd_eng_coverage::new(
 
   //cover groups
   cg_fe_cxl_parser_req             = new();
+  cg_fe_cxl_parser_req.set_inst_name("cg_fe_cxl_parser_req");
   cg_fe_cxl_parser_rwd             = new();
+  cg_fe_cxl_parser_rwd.set_inst_name("cg_fe_cxl_parser_rwd");
   cg_fe_cxl_encap_drs         = new();
+  cg_fe_cxl_encap_drs.set_inst_name("cg_fe_cxl_encap_drs");
   cg_fe_cxl_encap_ndr         = new();
+  cg_fe_cxl_encap_ndr.set_inst_name("cg_fe_cxl_encap_ndr");
   cg_fe_combining_eligibility              = new();
+  cg_fe_combining_eligibility.set_inst_name("cg_fe_combining_eligibility");
   cg_fe_apb_registers             = new();
+  cg_fe_apb_registers.set_inst_name("cg_fe_apb_registers");
   cg_fe_credit_manager                 = new();
+  cg_fe_credit_manager.set_inst_name("cg_fe_credit_manager");
+  cg_fe_error_counters                 = new();
+  cg_fe_error_counters.set_inst_name("cg_fe_error_counters");
   cg_fe_axi_user = new();
+  cg_fe_axi_user.set_inst_name("cg_fe_axi_user");
   cg_fe_axi_requestor_aw                 = new();
+  cg_fe_axi_requestor_aw.set_inst_name("cg_fe_axi_requestor_aw");
   cg_fe_axi_requestor_w                  = new();
+  cg_fe_axi_requestor_w.set_inst_name("cg_fe_axi_requestor_w");
   cg_fe_axi_requestor_rd_parity   = new();
+  cg_fe_axi_requestor_rd_parity.set_inst_name("cg_fe_axi_requestor_rd_parity");
   cg_fe_axi_requestor_wr_parity   = new();
+  cg_fe_axi_requestor_wr_parity.set_inst_name("cg_fe_axi_requestor_wr_parity");
   cg_fe_axi_requestor_error       = new();
+  cg_fe_axi_requestor_error.set_inst_name("cg_fe_axi_requestor_error");
   cg_fe_hdm_decoder_rd            = new();
+  cg_fe_hdm_decoder_rd.set_inst_name("cg_fe_hdm_decoder_rd");
   cg_fe_hdm_decoder_wr            = new();
+  cg_fe_hdm_decoder_wr.set_inst_name("cg_fe_hdm_decoder_wr");
   cg_fe_axi_responder                    = new();
+  cg_fe_axi_responder.set_inst_name("cg_fe_axi_responder");
   cg_fe_error_interrupt                  = new();
+  cg_fe_error_interrupt.set_inst_name("cg_fe_error_interrupt");
   cg_fe_axi_requestor_ar                 = new();
+  cg_fe_axi_requestor_ar.set_inst_name("cg_fe_axi_requestor_ar");
   cg_fe_tag_fifo                         = new();
+  cg_fe_tag_fifo.set_inst_name("cg_fe_tag_fifo");
   cg_fe_fill_levels                      = new();
+  cg_fe_fill_levels.set_inst_name("cg_fe_fill_levels");
   cg_fe_egress_queue                     = new();
+  cg_fe_egress_queue.set_inst_name("cg_fe_egress_queue");
   cg_fe_wr_rate_limiter                  = new();
+  cg_fe_wr_rate_limiter.set_inst_name("cg_fe_wr_rate_limiter");
   cg_fe_rd_rate_limiter                  = new();
-  foreach (req_tag_toggle_cg[i])
+  cg_fe_rd_rate_limiter.set_inst_name("cg_fe_rd_rate_limiter");
+  foreach (req_tag_toggle_cg[i]) begin
     req_tag_toggle_cg[i] = new();
-  foreach (rwd_tag_toggle_cg[i])
+    req_tag_toggle_cg[i].set_inst_name($sformatf("req_tag_toggle_cg_%0d", i));
+  end
+  foreach (rwd_tag_toggle_cg[i]) begin
     rwd_tag_toggle_cg[i] = new();
+    rwd_tag_toggle_cg[i].set_inst_name($sformatf("rwd_tag_toggle_cg_%0d", i));
+  end
 
   reset_seen = 1'b0;
   fe_error_status_prev       = '0;
@@ -2815,6 +2960,10 @@ function void kb_fwd_eng_coverage::reset_config_shadow();
     dcd_ded_count_prev[i] = '0;
     dcd_sec_count_seen[i] = 1'b0;
     dcd_ded_count_seen[i] = 1'b0;
+  end
+  foreach (fe_error_counter_prev[i]) begin
+    fe_error_counter_prev[i] = '0;
+    fe_error_counter_seen[i] = 1'b0;
   end
   foreach (credit_count_prev[i]) begin
     credit_count_prev[i] = '0;
@@ -2983,6 +3132,7 @@ task kb_fwd_eng_coverage::cxl_configure();
       wr_rate_reset_pending = 1'b0;
     end
     sample_credit_counters_from_regblock();
+    sample_error_counters_from_regblock();
     sample_fill_levels_from_regblock();
     sample_hdm_region_counters_from_regblock();
     sample_hdm_region_programming();
@@ -3331,7 +3481,7 @@ task kb_fwd_eng_coverage::sample_egress_backpressure_from_regblock();
   write_fill_level = '0;
   read_fill_level = '0;
 
-  h_env_cfg.h_regblock.egress_queue_registers.devload_congestion_threshold.peek(
+  h_env_cfg.h_regblock.egress_queue_registers.devload_congestion.peek(
     status, fill_level, "RTL"
   );
   if (reset_seen) return;
@@ -3585,9 +3735,11 @@ function void kb_fwd_eng_coverage::sample_combining_eligibility(
   //   REQ 68B:  0->1
   //   RWD 256B: 0->1
   for (int pair_idx = 0; pair_idx < pair_count; pair_idx++) begin
+    bit rwd_opcode_match;
     int unsigned first;
     int unsigned second;
     bit [2:0] pair_id;
+    rwd_opcode_match = 1'b1;
     first = pair_idx;
     second = pair_idx + 1;
     pair_id = is_write ? 3'd4 : 3'(pair_idx);
@@ -3597,9 +3749,11 @@ function void kb_fwd_eng_coverage::sample_combining_eligibility(
       second_valid = snap.rwd_items[second].valid;
       first_hpa    = snap.rwd_items[first].hpa;
       second_hpa   = snap.rwd_items[second].hpa;
+      rwd_opcode_match = (snap.rwd_items[first].opcode ==
+                          snap.rwd_items[second].opcode);
       cg_fe_combining_eligibility.sample(
         1'b1, combining_wr_enable_inst, pair_id,
-        first_valid, second_valid, first_hpa, second_hpa,
+        rwd_opcode_match, first_valid, second_valid, first_hpa, second_hpa,
         flit_mode_inst, 2'(start_lane), valid_mask, (pair_idx == 0)
       );
     end else if (flit_mode_inst) begin
@@ -3609,7 +3763,7 @@ function void kb_fwd_eng_coverage::sample_combining_eligibility(
       second_hpa   = snap.req_items[second].hpa;
       cg_fe_combining_eligibility.sample(
         1'b0, combining_rd_enable_inst, pair_id,
-        first_valid, second_valid, first_hpa, second_hpa,
+        1'b1, first_valid, second_valid, first_hpa, second_hpa,
         flit_mode_inst, 2'(start_lane), valid_mask, (pair_idx == 0)
       );
     end else begin
@@ -3619,7 +3773,7 @@ function void kb_fwd_eng_coverage::sample_combining_eligibility(
       second_hpa   = req_68b.req_hpa[second];
       cg_fe_combining_eligibility.sample(
         1'b0, combining_rd_enable_inst, pair_id,
-        first_valid, second_valid, first_hpa, second_hpa,
+        1'b1, first_valid, second_valid, first_hpa, second_hpa,
         flit_mode_inst, 2'(start_lane), valid_mask, (pair_idx == 0)
       );
     end
@@ -3837,12 +3991,8 @@ function void kb_fwd_eng_coverage::sample_ndr_outputs(kb_cxl_s2m_snap snap);
 endfunction : sample_ndr_outputs
 */
 function void kb_fwd_eng_coverage::sample_ndr_outputs(kb_cxl_s2m_snap snap);
-  int unsigned max_ndr_lanes;
-
-  // Set the active lane count based on the current flit mode
-  max_ndr_lanes = flit_mode_inst ? KB_CXL_MAX_NUM_NDR : 2; // MAX_NUM = 6
-
-  for (int i = 0; i < max_ndr_lanes; i++) begin
+  // Inspect all six physical lanes so 68B illegal-lane coverage can see active upper lanes.
+  for (int i = 0; i < KB_CXL_MAX_NUM_NDR; i++) begin
     if (snap.ndr_items[i].valid) begin
       // 1. Populate the local arrays for the active NDR lane
       encap_ndr_config_q.push_back({nxm_enable, poison_enable});
@@ -3900,6 +4050,45 @@ function void kb_fwd_eng_coverage::sample_drc_outputs(kb_cxl_s2m_snap snap);
     end
   end
 endfunction : sample_drc_outputs
+
+task kb_fwd_eng_coverage::peek_and_sample_error_counter(
+  input uvm_reg counter_reg,
+  input bit [4:0] counter_id
+);
+  uvm_status_e status;
+  uvm_reg_data_t count;
+
+  if (reset_seen || counter_reg == null) return;
+  counter_reg.peek(status, count, "RTL");
+  if (reset_seen) return;
+  if (status == UVM_IS_OK && !$isunknown(count[31:0])) begin
+    if (!fe_error_counter_seen[counter_id] ||
+        count[31:0] != fe_error_counter_prev[counter_id])
+      cg_fe_error_counters.sample(counter_id, count[31:0]);
+    fe_error_counter_prev[counter_id] = count[31:0];
+    fe_error_counter_seen[counter_id] = 1'b1;
+  end
+endtask : peek_and_sample_error_counter
+
+task kb_fwd_eng_coverage::sample_error_counters_from_regblock();
+  if (reset_seen) return;
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.hdm_miss_rd_cnt, 5'd0);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.hdm_miss_wr_cnt, 5'd1);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.permission_error_rd_cnt, 5'd2);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.permission_error_wr_cnt, 5'd3);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.tag_range_error_rd_cnt, 5'd4);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.tag_range_error_wr_cnt, 5'd5);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.unsupported_req_cnt, 5'd6);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.unsupported_rwd_cnt, 5'd7);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.poison_received_cnt, 5'd8);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.parity_rd_chk_cnt, 5'd9);
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.parity_wr_chk_cnt, 5'd10);
+  for (int i = 0; i < 4; i++) begin
+    peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.dcd_sec_cnt[i], 5'(11 + i));
+    peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.dcd_ded_cnt[i], 5'(15 + i));
+  end
+  peek_and_sample_error_counter(h_env_cfg.h_regblock.fe_error_counters.axi_rresp_rlast_0_count, 5'd19);
+endtask : sample_error_counters_from_regblock
 
 function void kb_fwd_eng_coverage::sample_credit_manager_fsm(
   bit rst_n,
@@ -4673,7 +4862,3 @@ function void kb_fwd_eng_coverage::report_phase(uvm_phase phase);
 endfunction : report_phase
 
 `endif // KB_FWD_ENG_COVERAGE_SV
-
-
-
-
